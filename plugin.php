@@ -20,6 +20,8 @@ license: gpl2
 $obj = Djebel_Plugin_Cache::getInstance();
 
 Dj_App_Hooks::addAction('app.plugin.static_content.pre_load_content', [ $obj, 'handleHttpCache', ]);
+Dj_App_Hooks::addAction('app.plugin.static_content.post_load_post', [ $obj, 'handleHttpCache', ]);
+Dj_App_Hooks::addAction('app.plugin.static_content.post_load_listing', [ $obj, 'handleHttpCacheFromListing', ]);
 
 /**
  * HTTP caching plugin for Djebel framework
@@ -30,40 +32,119 @@ class Djebel_Plugin_Cache
     private $plugin_id = 'djebel-cache';
 
     /**
-     * Handle HTTP cache headers for static content
-     * Generates ETag from file path + mtime, checks conditional headers, sends 304 if not modified
+     * Handle HTTP cache for single content
+     * Uses frontmatter last_modified, falls back to file mtime
      *
-     * @param array $ctx Context with 'file' key
+     * @param array $ctx Context with 'last_modified' and/or 'file'
      * @return void
      */
     public function handleHttpCache($ctx = [])
     {
+        if (!$this->isEnabled()) {
+            return;
+        }
+
         $file = empty($ctx['file']) ? '' : $ctx['file'];
+        $last_modified = empty($ctx['last_modified']) ? '' : $ctx['last_modified'];
 
-        if (empty($file)) {
+        // Try frontmatter last_modified first
+        if (!empty($last_modified)) {
+            $timestamp = strtotime($last_modified);
+
+            if (!empty($timestamp)) {
+                $cache_params = [
+                    'etag_input' => $last_modified,
+                    'timestamp' => $timestamp,
+                ];
+
+                $this->sendCacheHeaders($cache_params);
+                return;
+            }
+        }
+
+        // Fallback to file mtime
+        if (!empty($file) && file_exists($file)) {
+            $file_mtime = filemtime($file);
+
+            if (!empty($file_mtime)) {
+                $etag_input = $file . ':' . $file_mtime;
+
+                $cache_params = [
+                    'etag_input' => $etag_input,
+                    'timestamp' => $file_mtime,
+                ];
+
+                $this->sendCacheHeaders($cache_params);
+            }
+        }
+    }
+
+    /**
+     * Handle HTTP cache for listing page
+     * Uses newest last_modified from first/last file + count for ETag
+     *
+     * @param array $ctx Context with 'files' array
+     * @return void
+     */
+    public function handleHttpCacheFromListing($ctx = [])
+    {
+        if (!$this->isEnabled()) {
             return;
         }
 
-        if (!file_exists($file)) {
+        $files = empty($ctx['files']) ? [] : $ctx['files'];
+
+        if (empty($files)) {
             return;
         }
 
-        $options_obj = Dj_App_Options::getInstance();
-        $is_disabled = $options_obj->isDisabled('plugins.djebel-cache.http_cache_enabled');
+        $count = count($files);
 
-        if ($is_disabled) {
+        // Check first and last file, use newest last_modified
+        $first_file = reset($files);
+        $last_file = end($files);
+
+        $first_modified = empty($first_file['last_modified']) ? '' : $first_file['last_modified'];
+        $last_modified = empty($last_file['last_modified']) ? '' : $last_file['last_modified'];
+
+        $first_timestamp = empty($first_modified) ? 0 : strtotime($first_modified);
+        $last_timestamp = empty($last_modified) ? 0 : strtotime($last_modified);
+
+        // Pick newest
+        $timestamp = max($first_timestamp, $last_timestamp);
+
+        if (empty($timestamp)) {
             return;
         }
 
-        $file_mtime = filemtime($file);
+        $newest_modified = ($first_timestamp >= $last_timestamp) ? $first_modified : $last_modified;
+        $etag_input = $newest_modified . ':' . $count;
 
-        if (empty($file_mtime)) {
+        $cache_params = [
+            'etag_input' => $etag_input,
+            'timestamp' => $timestamp,
+        ];
+
+        $this->sendCacheHeaders($cache_params);
+    }
+
+    /**
+     * Generate and send HTTP cache headers
+     *
+     * @param array $params with 'etag_input' and 'timestamp' keys
+     * @return void
+     */
+    private function sendCacheHeaders($params)
+    {
+        $etag_input = empty($params['etag_input']) ? '' : $params['etag_input'];
+        $timestamp = empty($params['timestamp']) ? 0 : (int) $params['timestamp'];
+
+        if (empty($etag_input) || empty($timestamp)) {
             return;
         }
 
-        $etag_input = $file . ':' . $file_mtime;
         $etag = Dj_App_Util::generateHash($etag_input, 16);
-        $last_modified = gmdate('D, d M Y H:i:s', $file_mtime) . ' GMT';
+        $last_modified = gmdate('D, d M Y H:i:s', $timestamp) . ' GMT';
 
         $cache_params = [
             'etag' => $etag,
@@ -71,6 +152,21 @@ class Djebel_Plugin_Cache
         ];
 
         $this->applyHttpCacheHeaders($cache_params);
+    }
+
+    /**
+     * Check if HTTP caching is enabled
+     *
+     * @return bool
+     */
+    private function isEnabled()
+    {
+        $options_obj = Dj_App_Options::getInstance();
+        $is_disabled = $options_obj->isDisabled('plugins.djebel-cache.http_cache_enabled');
+
+        $is_enabled = !$is_disabled;
+
+        return $is_enabled;
     }
 
     /**
