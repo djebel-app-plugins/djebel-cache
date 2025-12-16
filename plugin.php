@@ -257,6 +257,9 @@ class Djebel_Plugin_Cache
         if (!empty($last_modified)) {
             $req_obj->setHeader('Last-Modified', $last_modified);
         }
+
+        // Enable browser caching (1 hour default)
+        $req_obj->setHeader('Cache-Control', 'public, max-age=3600');
     }
 
     /**
