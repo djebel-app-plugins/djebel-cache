@@ -19,247 +19,142 @@ license: gpl2
 
 $obj = Djebel_Plugin_Cache::getInstance();
 
-Dj_App_Hooks::addAction('app.plugin.static_content.pre_load_content', [ $obj, 'handleHttpCache', ]);
-Dj_App_Hooks::addAction('app.plugin.static_content.post_load_post', [ $obj, 'handleHttpCache', ]);
-Dj_App_Hooks::addAction('app.plugin.static_content.post_load_listing', [ $obj, 'handleHttpCacheFromListing', ]);
+Dj_App_Hooks::addAction('app.plugin.static_content.pre_load_content', [$obj, 'setLastModified']);
+Dj_App_Hooks::addAction('app.plugin.static_content.post_load_post', [$obj, 'setLastModified']);
+Dj_App_Hooks::addAction('app.plugin.static_content.post_load_listing', [$obj, 'setLastModified']);
+
+// 10 is ahead of the default priority, at which the headers are sent on this same action
+Dj_App_Hooks::addAction('app.page.output_http_headers', [$obj, 'handleHttpCache'], 10);
 
 /**
- * HTTP caching plugin for Djebel framework
- * Handles ETag generation, Last-Modified headers, and 304 Not Modified responses
+ * Lets a browser keep a page and ask each time whether it is still current. An unchanged page is
+ * answered with a 304 and no body, so a changed one is never missed and an unchanged one is not
+ * sent twice.
  */
 class Djebel_Plugin_Cache
 {
-    private $plugin_id = 'djebel-cache';
+    /**
+     * Keep the copy, but ask before each use; private keeps it out of shared caches.
+     */
+    const CACHE_CONTROL = 'private, no-cache';
 
     /**
-     * Handle HTTP cache for single content
-     * Uses frontmatter last_modified, falls back to file mtime
+     * Sets Last-Modified to the newest date of the content behind the page: the time its file
+     * changed, or the date the content gives itself when that is later.
      *
-     * @param array $ctx Context with 'last_modified' and/or 'file'
+     * @param array $ctx file and last_modified of one page or post, or files: a list of such records
      * @return void
      */
-    public function handleHttpCache($ctx = [])
+    public function setLastModified($ctx = [])
     {
-        if (!$this->isEnabled()) {
+        if (!$this->isCacheable()) {
             return;
         }
 
-        $file = empty($ctx['file']) ? '' : $ctx['file'];
-        $last_modified = empty($ctx['last_modified']) ? '' : $ctx['last_modified'];
+        $content_recs = empty($ctx['files']) ? [ $ctx, ] : $ctx['files'];
+        $newest_time = 0;
 
-        // Try frontmatter last_modified first
-        if (!empty($last_modified)) {
-            $timestamp = strtotime($last_modified);
+        foreach ($content_recs as $content_rec) {
+            if (!empty($content_rec['last_modified'])) {
+                $declared_time = Dj_App_Util::strtotime($content_rec['last_modified']);
+                $newest_time = max($newest_time, $declared_time);
+            }
 
-            if (!empty($timestamp)) {
-                $cache_params = [
-                    'etag_input' => $last_modified,
-                    'timestamp' => $timestamp,
-                ];
+            if (!empty($content_rec['file']) && is_file($content_rec['file'])) {
+                $file_time = filemtime($content_rec['file']);
+                $newest_time = max($newest_time, $file_time);
+            }
+        }
 
-                $this->sendCacheHeaders($cache_params);
+        if (empty($newest_time)) {
+            return;
+        }
+
+        // Content can carry a date that is still to come, and a page cannot have changed in the future
+        $now = time();
+        $newest_time = min($newest_time, $now);
+        $last_modified = gmdate('D, d M Y H:i:s', $newest_time) . ' GMT';
+
+        $req_obj = Dj_App_Request::getInstance();
+        $req_obj->setHeader('Last-Modified', $last_modified);
+    }
+
+    /**
+     * Tags the finished page and turns the answer into a 304 when the browser already holds it. The
+     * tag is made from the page itself, so a new theme, menu or plugin changes it like an edited
+     * text does.
+     *
+     * @return void
+     */
+    public function handleHttpCache()
+    {
+        if (!$this->isCacheable()) {
+            return;
+        }
+
+        $req_obj = Dj_App_Request::getInstance();
+
+        if ($req_obj->getResponseCode() != 200) {
+            return;
+        }
+
+        $content = $req_obj->getContent();
+
+        if (empty($content)) {
+            return;
+        }
+
+        // Whoever chose a policy for this page keeps it, such as no-store on a page with a login.
+        // It is a header waiting to be sent, 'Cache-Control', or a line PHP already holds,
+        // 'Cache-Control: no-store', the way a session start adds it
+        $headers = $req_obj->getHeaders();
+        $header_names = array_keys($headers);
+        $sent_headers = headers_list();
+        $header_names = array_merge($header_names, $sent_headers);
+
+        foreach ($header_names as $header_name) {
+            if (stripos($header_name, 'cache-control') === 0) {
                 return;
             }
         }
 
-        // Fallback to file mtime
-        if (!empty($file) && file_exists($file)) {
-            $file_mtime = filemtime($file);
+        $etag = Dj_App_Util::generateHash($content, 16);
+        $etag = '"' . $etag . '"';
 
-            if (!empty($file_mtime)) {
-                $etag_input = $file . ':' . $file_mtime;
+        $req_obj->setHeader('ETag', $etag);
+        $req_obj->setHeader('Cache-Control', self::CACHE_CONTROL);
 
-                $cache_params = [
-                    'etag_input' => $etag_input,
-                    'timestamp' => $file_mtime,
-                ];
-
-                $this->sendCacheHeaders($cache_params);
-            }
-        }
-    }
-
-    /**
-     * Handle HTTP cache for listing page
-     * Uses newest last_modified from first/last file + count for ETag
-     *
-     * @param array $ctx Context with 'files' array
-     * @return void
-     */
-    public function handleHttpCacheFromListing($ctx = [])
-    {
-        if (!$this->isEnabled()) {
-            return;
-        }
-
-        $files = empty($ctx['files']) ? [] : $ctx['files'];
-
-        if (empty($files)) {
-            return;
-        }
-
-        $count = count($files);
-
-        // Check first and last file, use newest last_modified
-        $first_file = reset($files);
-        $last_file = end($files);
-
-        $first_modified = empty($first_file['last_modified']) ? '' : $first_file['last_modified'];
-        $last_modified = empty($last_file['last_modified']) ? '' : $last_file['last_modified'];
-
-        $first_timestamp = empty($first_modified) ? 0 : strtotime($first_modified);
-        $last_timestamp = empty($last_modified) ? 0 : strtotime($last_modified);
-
-        // Pick newest
-        $timestamp = max($first_timestamp, $last_timestamp);
-
-        if (empty($timestamp)) {
-            return;
-        }
-
-        $newest_modified = ($first_timestamp >= $last_timestamp) ? $first_modified : $last_modified;
-        $etag_input = $newest_modified . ':' . $count;
-
-        $cache_params = [
-            'etag_input' => $etag_input,
-            'timestamp' => $timestamp,
-        ];
-
-        $this->sendCacheHeaders($cache_params);
-    }
-
-    /**
-     * Generate and send HTTP cache headers
-     *
-     * @param array $params with 'etag_input' and 'timestamp' keys
-     * @return void
-     */
-    private function sendCacheHeaders($params)
-    {
-        $etag_input = empty($params['etag_input']) ? '' : $params['etag_input'];
-        $timestamp = empty($params['timestamp']) ? 0 : (int) $params['timestamp'];
-
-        if (empty($etag_input) || empty($timestamp)) {
-            return;
-        }
-
-        $etag = Dj_App_Util::generateHash($etag_input, 16);
-        $last_modified = gmdate('D, d M Y H:i:s', $timestamp) . ' GMT';
-
-        $cache_params = [
+        // The date is left out on purpose: it is the content's alone, so a browser that sends only a
+        // date gets the full page rather than one with an old theme
+        $copy_params = [
             'etag' => $etag,
-            'last_modified' => $last_modified,
         ];
 
-        $this->applyHttpCacheHeaders($cache_params);
+        if ($req_obj->isClientCopyCurrent($copy_params)) {
+            $req_obj->setResponseCode(304);
+            $req_obj->clearContent();
+        }
     }
 
     /**
-     * Check if HTTP caching is enabled
+     * Whether this answer may be kept at all: the plugin is on and the page was asked for, not sent
+     * a form. The answer to a form can repeat what the visitor typed.
      *
      * @return bool
      */
-    private function isEnabled()
+    public function isCacheable()
     {
-        $options_obj = Dj_App_Options::getInstance();
-        $is_disabled = $options_obj->isDisabled('plugins.djebel-cache.http_cache_enabled');
+        $req_obj = Dj_App_Request::getInstance();
 
-        $is_enabled = !$is_disabled;
-
-        return $is_enabled;
-    }
-
-    /**
-     * Check if client's cached version is still valid (for 304 Not Modified responses)
-     *
-     * @param array $params Cache parameters with 'etag' and 'last_modified' keys
-     * @return bool True if content not modified (should send 304), false otherwise
-     */
-    private function isContentNotModified($params)
-    {
-        $params_filtered = array_filter($params);
-
-        if (empty($params_filtered)) {
+        if (!$req_obj->isGet() && !$req_obj->isHead()) {
             return false;
         }
 
-        $etag = empty($params['etag']) ? '' : $params['etag'];
-        $last_modified = empty($params['last_modified']) ? '' : $params['last_modified'];
+        $options_obj = Dj_App_Options::getInstance();
+        $is_disabled = $options_obj->isDisabled('plugins.djebel-cache.http_cache_enabled');
+        $is_cacheable = !$is_disabled;
 
-        // Check If-None-Match header (ETag comparison) - takes precedence per RFC 7232
-        $if_none_match = empty($_SERVER['HTTP_IF_NONE_MATCH']) ? '' : $_SERVER['HTTP_IF_NONE_MATCH'];
-
-        if (!empty($if_none_match) && !empty($etag)) {
-            $if_none_match_clean = trim($if_none_match, '"');
-            $etag_clean = trim($etag, '"');
-
-            if ($if_none_match_clean === $etag_clean) {
-                return true;
-            }
-        }
-
-        // Check If-Modified-Since header (timestamp comparison)
-        $if_modified_since = empty($_SERVER['HTTP_IF_MODIFIED_SINCE']) ? '' : $_SERVER['HTTP_IF_MODIFIED_SINCE'];
-
-        if (!empty($if_modified_since) && !empty($last_modified)) {
-            $if_modified_timestamp = strtotime($if_modified_since);
-
-            if (empty($if_modified_timestamp)) {
-                return false;
-            }
-
-            $last_modified_timestamp = strtotime($last_modified);
-
-            if (empty($last_modified_timestamp)) {
-                return false;
-            }
-
-            if ($last_modified_timestamp <= $if_modified_timestamp) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * Apply HTTP cache headers and handle 304 responses
-     *
-     * @param array $params Cache parameters with 'etag' and 'last_modified' keys
-     * @return void
-     */
-    private function applyHttpCacheHeaders($params)
-    {
-        $req_obj = Dj_App_Request::getInstance();
-        $etag = empty($params['etag']) ? '' : $params['etag'];
-        $last_modified = empty($params['last_modified']) ? '' : $params['last_modified'];
-
-        if ($this->isContentNotModified($params)) {
-            if (!empty($etag)) {
-                $etag_header = sprintf('"%s"', $etag);
-                $req_obj->setHeader('ETag', $etag_header);
-            }
-
-            if (!empty($last_modified)) {
-                $req_obj->setHeader('Last-Modified', $last_modified);
-            }
-
-            $req_obj->setResponseCode(304);
-            $req_obj->outputHeaders();
-            Dj_App::exit();
-        }
-
-        if (!empty($etag)) {
-            $etag_header = sprintf('"%s"', $etag);
-            $req_obj->setHeader('ETag', $etag_header);
-        }
-
-        if (!empty($last_modified)) {
-            $req_obj->setHeader('Last-Modified', $last_modified);
-        }
-
-        // Enable browser caching (1 hour default)
-        $req_obj->setHeader('Cache-Control', 'public, max-age=3600');
+        return $is_cacheable;
     }
 
     /**
