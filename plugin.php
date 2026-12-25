@@ -46,9 +46,12 @@ class Djebel_Plugin_Cache
 
     /**
      * A proxy finds a page by its address alone. Naming these makes it pass on a request that carries
-     * one of them, so a visitor who has just signed in is never given the signed-out page.
+     * one of them, so a visitor who has just signed in is never given the signed-out page. The
+     * forwarded ones change the links of the page, and any visitor can send them, so a page made for
+     * such a request is never given to the next visitor. nginx keeps no page at all when the list is
+     * longer than 128 characters, and a page may add names of its own.
      */
-    const PROXY_VARY = 'Cookie, Authorization, Origin';
+    const PROXY_VARY = 'Cookie, Authorization, Origin, X-Forwarded-Host, X-Forwarded-Port, X-Forwarded-Proto, X-Forwarded-Prefix';
 
     /**
      * Sets Last-Modified to the newest date of the content behind the page: the time its file

@@ -20,6 +20,11 @@ A proxy or a CDN is never allowed to hold these, so one visitor's page can't rea
 - a request from a script on another site (one with an `Origin` header)
 - the answer to a submitted form, which gets no cache headers at all
 
+A request can also carry a header that changes the links of the page: `X-Forwarded-Host`,
+`X-Forwarded-Port`, `X-Forwarded-Proto` or `X-Forwarded-Prefix`. The plugin names them in `Vary`, so a
+proxy keeps a page made for such a request apart from the one everybody else gets. If your CDN ignores
+`Vary`, have it drop these headers, or set `proxy_ttl` to 0.
+
 A page that already has a `Cache-Control` header keeps it, and the plugin leaves it alone.
 
 If your site shows different pages at the same address **without** a cookie, for example by country or

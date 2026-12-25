@@ -213,20 +213,24 @@ class Djebel_Plugin_Cache_Test extends TestCase
 
     /**
      * Pins that with nothing configured a proxy may hold the page every visitor gets for a minute,
-     * the browser still asks on every visit, and the proxy is told which requests to pass on.
+     * the browser still asks on every visit, and the proxy is told which requests to pass on: the
+     * ones that may be personal and the ones whose headers change the links of the page.
      */
     public function testHandleHttpCacheLetsAProxyHoldAPublicPage()
     {
+        $proxy_vary = 'Cookie, Authorization, Origin, X-Forwarded-Host, X-Forwarded-Port, X-Forwarded-Proto, X-Forwarded-Prefix';
         $headers = $this->visitPage();
 
         $this->assertSame('max-age=0, must-revalidate, s-maxage=60', $headers['Cache-Control']);
-        $this->assertSame('Cookie, Authorization, Origin', $headers['Vary']);
+        $this->assertSame($proxy_vary, $headers['Vary']);
         $this->assertArrayHasKey('ETag', $headers);
 
         $page_headers = [ 'vary' => 'Accept-Language', ];
         $headers = $this->visitPage([], $page_headers);
+        $vary_len = strlen($headers['Vary']);
 
-        $this->assertSame('Cookie, Authorization, Origin, Accept-Language', $headers['Vary'], 'what the page varies on stays');
+        $this->assertSame($proxy_vary . ', Accept-Language', $headers['Vary'], 'what the page varies on stays');
+        $this->assertLessThanOrEqual(128, $vary_len, 'nginx keeps no page with a longer list');
     }
 
     /**
